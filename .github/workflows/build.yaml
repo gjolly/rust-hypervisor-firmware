@@ -40,5 +40,5 @@ jobs:
       - if: ${{ matrix.tests }}
         name: Unit tests
         run: |
-          sudo apt-get install -y mtools
+          sudo apt-get install -y dosfstools fdisk mtools
           bash scripts/run_unit_tests.sh

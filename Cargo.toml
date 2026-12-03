@@ -53,3 +53,6 @@ dirs = "7.0.0"
 rand = "0.10.1"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl"] }
 tempfile = "3.27.0"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+libc = "0.2"

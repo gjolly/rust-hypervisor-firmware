@@ -2,12 +2,14 @@
 // Copyright © 2019 Intel Corporation
 
 use heapless::String;
+use log::{info, warn};
 
 use crate::{
+    block::SectorRead,
     bootfs::{self, Filesystem},
     bootinfo,
     bzimage::{self, Kernel},
-    fat,
+    efi, fat,
 };
 
 const ENTRY_DIRECTORY: &str = "/loader/entries";
@@ -16,7 +18,7 @@ const MAX_NAME_SIZE: usize = 255;
 
 #[allow(dead_code)]
 #[derive(Debug)]
-pub enum Error {
+enum Error {
     File(bootfs::Error),
     BzImage(bzimage::Error),
     UnterminatedString,
@@ -59,13 +61,17 @@ fn settings(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// Read the default entry pattern from the ESP.
+/// The optional default pattern lives on the ESP, as in ESP-only boot.
 fn default_entry_pattern(
     esp: Filesystem,
     text: &mut [u8; MAX_CONFIG_SIZE],
 ) -> Result<[u8; MAX_NAME_SIZE + 1], Error> {
     let mut pattern = [0; MAX_NAME_SIZE + 1];
-    let conf = read_text(esp, "/loader/loader.conf", text)?;
+    let conf = match read_text(esp, "/loader/loader.conf", text) {
+        Ok(conf) => conf,
+        Err(Error::File(bootfs::Error::NotFound)) => return Ok(pattern),
+        Err(error) => return Err(error),
+    };
     if let Some((_, value)) = settings(conf).filter(|(key, _)| *key == "default").last() {
         if value.len() > MAX_NAME_SIZE {
             return Err(Error::InvalidConfig);
@@ -78,6 +84,7 @@ fn default_entry_pattern(
 struct Entry<'a> {
     fs: Filesystem<'a>,
     name: String<MAX_NAME_SIZE>,
+    matches_default: bool,
 }
 
 impl Entry<'_> {
@@ -125,6 +132,7 @@ fn find_entry<'a>(fs: Filesystem<'a>, pattern: &[u8]) -> Result<Option<Entry<'a>
             selected = Some(Entry {
                 fs,
                 name: String::try_from(name).unwrap(),
+                matches_default,
             });
         }
         matches_default
@@ -239,15 +247,87 @@ fn load_entry(
     Ok(kernel)
 }
 
-pub fn load_default_entry(
-    fs: &fat::Filesystem,
+fn try_direct_boot(
+    xbootldr: Option<Filesystem>,
+    esp: Filesystem,
     info: &dyn bootinfo::Info,
-) -> Result<Kernel, Error> {
-    let fs = Filesystem::Fat(fs);
+) -> Result<Option<Kernel>, Error> {
     let mut text = [0; MAX_CONFIG_SIZE];
-    let pattern = default_entry_pattern(fs, &mut text)?;
-    let entry = find_entry(fs, &pattern)?.ok_or(bootfs::Error::NotFound)?;
-    load_entry(&entry, info, &mut text)
+    let pattern = default_entry_pattern(esp, &mut text)?;
+    let find = |name, fs| match find_entry(fs, &pattern) {
+        Ok(entry) => entry,
+        Err(error) => {
+            warn!("Cannot list Type #1 entries on {name}: {error:?}");
+            None
+        }
+    };
+    let mut entries = [
+        ("XBOOTLDR", xbootldr.and_then(|fs| find("XBOOTLDR", fs))),
+        ("ESP", find("ESP", esp)),
+    ];
+    // Honor an explicit ESP match before an unmatched XBOOTLDR entry.
+    if entries[1]
+        .1
+        .as_ref()
+        .is_some_and(|entry| entry.matches_default)
+        && !entries[0]
+            .1
+            .as_ref()
+            .is_some_and(|entry| entry.matches_default)
+    {
+        entries.swap(0, 1);
+    }
+    for (partition, entry) in entries {
+        let Some(entry) = entry else { continue };
+        match load_entry(&entry, info, &mut text) {
+            Ok(kernel) => {
+                info!("Loaded Type #1 entry {} from {partition}", entry.name);
+                return Ok(Some(kernel));
+            }
+            Err(error) => warn!(
+                "Cannot load Type #1 entry {} from {partition}: {error:?}",
+                entry.name
+            ),
+        }
+    }
+    Ok(None)
+}
+
+// Keep the kernel's zeropage on the stack, including for ESP-only boot.
+#[allow(clippy::large_enum_variant)]
+pub enum Boot<'a> {
+    Linux(Kernel),
+    Efi(fat::Node<'a>),
+}
+
+pub fn prepare_boot<'a>(
+    device: &dyn SectorRead,
+    xbootldr: Option<(u64, u64)>,
+    esp: &'a fat::Filesystem,
+    info: &dyn bootinfo::Info,
+) -> Result<Boot<'a>, fat::Error> {
+    let source = xbootldr.and_then(|(start, end)| {
+        let mut fs = fat::Filesystem::new(device, start, end);
+        match fs.init() {
+            Ok(()) => Some(fs),
+            Err(error) => {
+                warn!("Cannot open XBOOTLDR as FAT: {error:?}");
+                None
+            }
+        }
+    });
+    match try_direct_boot(
+        source.as_ref().map(Filesystem::Fat),
+        Filesystem::Fat(esp),
+        info,
+    ) {
+        Ok(Some(kernel)) => return Ok(Boot::Linux(kernel)),
+        Ok(None) => {}
+        Err(error) => warn!("Cannot select a Type #1 entry: {error:?}"),
+    }
+
+    info!("Using EFI boot");
+    Ok(Boot::Efi(esp.open(efi::EFI_BOOT_PATH)?))
 }
 
 #[cfg(test)]
@@ -322,3 +402,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "loader_disk_tests.rs"]
+mod disk_tests;

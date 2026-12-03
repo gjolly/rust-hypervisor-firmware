@@ -139,7 +139,6 @@ pub fn get_partitions(r: &dyn SectorRead, parts_out: &mut [PartitionEntry]) -> R
 
 pub struct BootPartitions {
     pub esp: (u64, u64),
-    #[allow(dead_code)]
     pub xbootldr: Option<(u64, u64)>,
 }
 
@@ -215,7 +214,7 @@ pub mod tests {
                 Ok(_) => {}
                 Err(_) => return Err(block::Error::BlockIO),
             }
-            match file.read(data) {
+            match file.read_exact(data) {
                 Ok(_) => {}
                 Err(_) => return Err(block::Error::BlockIO),
             }

@@ -16,7 +16,7 @@
 #[cfg(all(not(test), not(feature = "integration_tests")))]
 use core::panic::PanicInfo;
 
-use log::{error, info, warn};
+use log::{error, info};
 #[cfg(all(
     not(test),
     not(feature = "integration_tests"),
@@ -100,7 +100,6 @@ enum Error {
     Virtio(virtio::Error),
     Partition(part::Error),
     Fat(fat::Error),
-    Loader(loader::Error),
     Pe(pe::Error),
     ImageTooLarge,
 }
@@ -134,22 +133,13 @@ fn boot_from_device(
     }
     info!("Filesystem ready");
 
-    match loader::load_default_entry(&f, info) {
-        Ok(mut kernel) => {
+    let mut file = match loader::prepare_boot(device, partitions.xbootldr, &f, info) {
+        Ok(loader::Boot::Linux(mut kernel)) => {
             info!("Jumping to kernel");
             kernel.boot();
             return Ok(());
         }
-        Err(err) => {
-            warn!("Error loading default entry: {err:?}");
-            // Fall through to EFI boot
-        }
-    }
-
-    info!("Using EFI boot.");
-
-    let mut file = match f.open(efi::EFI_BOOT_PATH) {
-        Ok(file) => file,
+        Ok(loader::Boot::Efi(file)) => file,
         Err(err) => {
             error!("Failed to load default EFI binary: {err:?}");
             return Err(Error::Fat(err));
