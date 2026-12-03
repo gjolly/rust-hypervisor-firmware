@@ -1,108 +1,139 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright © 2019 Intel Corporation
 
+use heapless::String;
+
 use crate::{
-    block::SectorBuf,
+    bootfs::{self, Filesystem},
     bootinfo,
     bzimage::{self, Kernel},
-    common::ascii_strip,
-    fat::{self, Read},
+    fat,
 };
 
 const ENTRY_DIRECTORY: &str = "/loader/entries";
-
-pub struct LoaderConfig {
-    pub bzimage_path: [u8; 260],
-    pub initrd_path: [u8; 260],
-    pub cmdline: [u8; 4096],
-}
-
-impl Default for LoaderConfig {
-    fn default() -> Self {
-        Self {
-            bzimage_path: [0; 260],
-            initrd_path: [0; 260],
-            cmdline: [0; 4096],
-        }
-    }
-}
+const MAX_CONFIG_SIZE: usize = 4096;
+const MAX_NAME_SIZE: usize = 255;
 
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum Error {
-    File(fat::Error),
+    File(bootfs::Error),
     BzImage(bzimage::Error),
     UnterminatedString,
     InvalidPattern,
+    InvalidConfig,
 }
 
-impl From<fat::Error> for Error {
-    fn from(e: fat::Error) -> Error {
-        Error::File(e)
+impl From<bootfs::Error> for Error {
+    fn from(error: bootfs::Error) -> Self {
+        Self::File(error)
     }
 }
 
 impl From<bzimage::Error> for Error {
-    fn from(e: bzimage::Error) -> Error {
-        Error::BzImage(e)
+    fn from(error: bzimage::Error) -> Self {
+        Self::BzImage(error)
     }
 }
 
-/// Given a `loader.conf` file, find the `default` option value.
-fn default_entry_pattern(f: &mut fat::File) -> Result<[u8; 260], fat::Error> {
-    let mut data = [0; 4096];
-    assert!(f.get_size() as usize <= data.len());
-    assert!(data.len() >= SectorBuf::len());
-
-    let mut entry_pattern = [0; 260];
-    let mut offset = 0;
-    loop {
-        match f.read(&mut data[offset..offset + SectorBuf::len()]) {
-            Err(fat::Error::EndOfFile) => break,
-            Err(e) => return Err(e),
-            Ok(_) => {
-                offset += SectorBuf::len();
-            }
-        }
+fn read_text<'a>(
+    fs: Filesystem,
+    path: &str,
+    buf: &'a mut [u8; MAX_CONFIG_SIZE],
+) -> Result<&'a str, Error> {
+    let mut file = fs.open(path)?;
+    let data = buf
+        .get_mut(..file.len() as usize)
+        .ok_or(Error::InvalidConfig)?;
+    file.read_exact(data)?;
+    if data.contains(&0) {
+        return Err(Error::InvalidConfig);
     }
-
-    let conf = unsafe { core::str::from_utf8_unchecked(&data) };
-    for line in conf.lines() {
-        if let Some(mut pattern) = line.strip_prefix("default") {
-            pattern = pattern.trim();
-            entry_pattern[0..pattern.len()].copy_from_slice(pattern.as_bytes());
-        }
-    }
-
-    Ok(entry_pattern)
+    core::str::from_utf8(data).map_err(|_| Error::InvalidConfig)
 }
 
-/// Given a glob-like pattern, select a boot entry from `/loader/entries/`,
-/// falling back to the first entry encountered if no match is found.
-fn find_entry(fs: &fat::Filesystem, pattern: &[u8]) -> Result<[u8; 255], Error> {
-    let mut dir: fat::Directory = fs.open(ENTRY_DIRECTORY)?.try_into()?;
-    let mut fallback = None;
-    loop {
-        match dir.next_entry() {
-            Ok(de) => {
-                if !de.is_file() {
-                    continue;
-                }
-                let file_name = de.long_name();
-                // return the first matching file name
-                if compare_entry(&file_name, pattern)? {
-                    return Ok(file_name);
-                }
-                // only fallback to entry files ending with `.conf`
-                if fallback.is_none() && compare_entry(&file_name, b"*.conf\0")? {
-                    fallback = Some(file_name);
-                }
-            }
-            Err(fat::Error::EndOfFile) => break,
-            Err(err) => return Err(err.into()),
+fn settings(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|line| {
+        let (key, value) = line.trim_start().split_once(char::is_whitespace)?;
+        Some((key, value.trim()))
+    })
+}
+
+/// Read the default entry pattern from the ESP.
+fn default_entry_pattern(
+    esp: Filesystem,
+    text: &mut [u8; MAX_CONFIG_SIZE],
+) -> Result<[u8; MAX_NAME_SIZE + 1], Error> {
+    let mut pattern = [0; MAX_NAME_SIZE + 1];
+    let conf = read_text(esp, "/loader/loader.conf", text)?;
+    if let Some((_, value)) = settings(conf).filter(|(key, _)| *key == "default").last() {
+        if value.len() > MAX_NAME_SIZE {
+            return Err(Error::InvalidConfig);
         }
+        pattern[..value.len()].copy_from_slice(value.as_bytes());
     }
-    fallback.ok_or_else(|| fat::Error::NotFound.into())
+    Ok(pattern)
+}
+
+struct Entry<'a> {
+    fs: Filesystem<'a>,
+    name: String<MAX_NAME_SIZE>,
+}
+
+impl Entry<'_> {
+    fn path(&self) -> String<{ ENTRY_DIRECTORY.len() + 1 + MAX_NAME_SIZE }> {
+        let mut path = String::new();
+        path.push_str(ENTRY_DIRECTORY).unwrap();
+        path.push('/').unwrap();
+        path.push_str(&self.name).unwrap();
+        path
+    }
+
+    fn open_artifact(&self, path: &str) -> Result<bootfs::File<'_>, bootfs::Error> {
+        if path.is_empty() {
+            return Err(bootfs::Error::InvalidPath);
+        }
+        if fat::is_absolute_path(path) {
+            return self.fs.open(path);
+        }
+        let mut absolute = String::<MAX_CONFIG_SIZE>::new();
+        absolute.push('/').unwrap();
+        absolute
+            .push_str(path)
+            .map_err(|_| bootfs::Error::InvalidPath)?;
+        self.fs.open(&absolute)
+    }
+}
+
+fn find_entry<'a>(fs: Filesystem<'a>, pattern: &[u8]) -> Result<Option<Entry<'a>>, Error> {
+    let mut selected = None;
+    let mut result = Ok(());
+    let scan = fs.visit_files(ENTRY_DIRECTORY, |name| {
+        if !name.ends_with(".conf") || name.len() > MAX_NAME_SIZE {
+            return false;
+        }
+        let mut terminated = [0; MAX_NAME_SIZE + 1];
+        terminated[..name.len()].copy_from_slice(name.as_bytes());
+        let matches_default = match compare_entry(&terminated[..=name.len()], pattern) {
+            Ok(matches) => matches,
+            Err(error) => {
+                result = Err(error);
+                return true;
+            }
+        };
+        if selected.is_none() || matches_default {
+            selected = Some(Entry {
+                fs,
+                name: String::try_from(name).unwrap(),
+            });
+        }
+        matches_default
+    });
+    match scan {
+        Ok(()) | Err(bootfs::Error::NotFound) => result?,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(selected)
 }
 
 /// Attempt to match a file name with a glob-like pattern.
@@ -124,8 +155,6 @@ fn compare_entry(file_name: &[u8], pattern: &[u8]) -> Result<bool, Error> {
         while let Some(p) = pattern.get(idx) {
             idx += 1;
             let f = name_iter.peek().ok_or(Error::UnterminatedString)?;
-            #[cfg(test)]
-            println!("{} ~ {}", *p as char, *f as char);
             match p {
                 b'\0' => return Ok(*f == b'\0'),
                 b'\\' => {
@@ -157,8 +186,6 @@ fn compare_entry(file_name: &[u8], pattern: &[u8]) -> Result<bool, Error> {
                     }
                     return Ok(*pattern.get(idx).ok_or(Error::UnterminatedString)? == b'\0');
                 }
-                // TODO
-                b'[' => todo!("patterns containing `[...]` sets are not supported"),
                 _ if *p != *f => return Ok(false),
                 _ => (),
             }
@@ -170,99 +197,63 @@ fn compare_entry(file_name: &[u8], pattern: &[u8]) -> Result<bool, Error> {
     compare_entry_inner(name_iter, pattern, 32)
 }
 
-fn parse_entry(f: &mut fat::File) -> Result<LoaderConfig, fat::Error> {
-    let mut data = [0; 4096];
-    assert!(f.get_size() as usize <= data.len());
-    assert!(data.len() >= SectorBuf::len());
-
-    let mut loader_config = LoaderConfig::default();
-
-    let mut offset = 0;
-    loop {
-        match f.read(&mut data[offset..offset + SectorBuf::len()]) {
-            Err(fat::Error::EndOfFile) => break,
-            Err(e) => return Err(e),
-            Ok(_) => {
-                offset += SectorBuf::len();
-            }
-        }
-    }
-
-    let conf = unsafe { core::str::from_utf8_unchecked(&data) };
-    for line in conf.lines() {
-        if let Some(entry) = line.strip_prefix("linux") {
-            let entry = entry.trim();
-            loader_config.bzimage_path[0..entry.len()].copy_from_slice(entry.as_bytes());
-        }
-        if let Some(entry) = line.strip_prefix("options") {
-            let entry = entry.trim();
-            loader_config.cmdline[0..entry.len()].copy_from_slice(entry.as_bytes());
-        }
-        if let Some(entry) = line.strip_prefix("initrd") {
-            let entry = entry.trim();
-            loader_config.initrd_path[0..entry.len()].copy_from_slice(entry.as_bytes());
-        }
-    }
-
-    Ok(loader_config)
+#[derive(Default)]
+struct LoaderConfig<'a> {
+    linux: &'a str,
+    initrd: &'a str,
+    options: &'a str,
 }
 
-fn default_entry_path(fs: &fat::Filesystem) -> Result<[u8; 260], Error> {
-    let mut f = match fs.open("/loader/loader.conf")? {
-        fat::Node::File(f) => f,
-        _ => return Err(fat::Error::NotFound.into()),
+fn parse_entry(text: &str) -> LoaderConfig<'_> {
+    let mut config = LoaderConfig::default();
+    for (key, value) in settings(text) {
+        match key {
+            "linux" => config.linux = value,
+            "initrd" => config.initrd = value,
+            "options" => config.options = value,
+            _ => {}
+        }
+    }
+    config
+}
+
+fn load_entry(
+    entry: &Entry,
+    info: &dyn bootinfo::Info,
+    text: &mut [u8; MAX_CONFIG_SIZE],
+) -> Result<Kernel, Error> {
+    let config = parse_entry(read_text(entry.fs, &entry.path(), text)?);
+    let mut bzimage = entry.open_artifact(config.linux)?;
+    let mut initrd = if config.initrd.is_empty() {
+        None
+    } else {
+        Some(entry.open_artifact(config.initrd)?)
     };
-    let default_entry_pattern = default_entry_pattern(&mut f)?;
 
-    let default_entry = find_entry(fs, &default_entry_pattern)?;
-    let default_entry = ascii_strip(&default_entry);
-
-    let mut entry_path = [0u8; 260];
-    entry_path[0..ENTRY_DIRECTORY.len()].copy_from_slice(ENTRY_DIRECTORY.as_bytes());
-    entry_path[ENTRY_DIRECTORY.len()] = b'/';
-    entry_path[ENTRY_DIRECTORY.len() + 1..ENTRY_DIRECTORY.len() + default_entry.len() + 1]
-        .copy_from_slice(default_entry.as_bytes());
-    Ok(entry_path)
+    let mut kernel = Kernel::new(info);
+    kernel.load_kernel(info, &mut bzimage)?;
+    if let Some(file) = &mut initrd {
+        kernel.load_initrd(file)?;
+    }
+    kernel.set_cmdline(info.cmdline(), config.options.as_bytes())?;
+    Ok(kernel)
 }
 
 pub fn load_default_entry(
     fs: &fat::Filesystem,
     info: &dyn bootinfo::Info,
 ) -> Result<Kernel, Error> {
-    let default_entry_path = default_entry_path(fs)?;
-    let default_entry_path = ascii_strip(&default_entry_path);
-
-    let mut f = match fs.open(default_entry_path)? {
-        fat::Node::File(f) => f,
-        _ => return Err(Error::File(fat::Error::NotFound)),
-    };
-    let entry = parse_entry(&mut f)?;
-
-    let bzimage_path = ascii_strip(&entry.bzimage_path);
-    let initrd_path = ascii_strip(&entry.initrd_path);
-    let cmdline = ascii_strip(&entry.cmdline);
-
-    let mut kernel = Kernel::new(info);
-
-    let mut bzimage_file = fs.open(bzimage_path)?;
-    kernel.load_kernel(info, &mut bzimage_file)?;
-
-    if !initrd_path.is_empty() {
-        let mut initrd_file = fs.open(initrd_path)?;
-        kernel.load_initrd(&mut initrd_file)?;
-    }
-
-    kernel.append_cmdline(info.cmdline());
-    kernel.append_cmdline(cmdline.as_bytes());
-
-    Ok(kernel)
+    let fs = Filesystem::Fat(fs);
+    let mut text = [0; MAX_CONFIG_SIZE];
+    let pattern = default_entry_pattern(fs, &mut text)?;
+    let entry = find_entry(fs, &pattern)?.ok_or(bootfs::Error::NotFound)?;
+    load_entry(&entry, info, &mut text)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::fat::Read;
+    use super::*;
     use crate::part::tests::*;
-    use core::convert::TryInto;
 
     #[test]
     fn test_default_entry() {
@@ -271,26 +262,22 @@ mod tests {
         let mut fs = crate::fat::Filesystem::new(&d, start, end);
         fs.init().expect("Error initialising filesystem");
 
-        let mut f: crate::fat::File = fs.open("/loader/loader.conf").unwrap().try_into().unwrap();
-        let s = super::default_entry_pattern(&mut f).unwrap();
-        let s = super::ascii_strip(&s);
-        assert_eq!(s, "Clear-linux-kvm-5.0.6-318");
+        let fs = Filesystem::Fat(&fs);
+        let mut text = [0; MAX_CONFIG_SIZE];
+        let pattern = default_entry_pattern(fs, &mut text).unwrap();
+        let name = crate::common::ascii_strip(&pattern);
+        assert_eq!(name, "Clear-linux-kvm-5.0.6-318");
 
-        let default_entry_path = super::default_entry_path(&fs).unwrap();
-        let default_entry_path = super::ascii_strip(&default_entry_path);
+        let entry = find_entry(fs, &pattern).unwrap().unwrap();
+        let path = entry.path();
+        assert_eq!(path, format!("/loader/entries/{name}.conf").as_str());
 
+        let entry = parse_entry(read_text(fs, &path, &mut text).unwrap());
         assert_eq!(
-            default_entry_path,
-            format!("/loader/entries/{s}.conf").as_str()
+            entry.linux,
+            "/EFI/org.clearlinux/kernel-org.clearlinux.kvm.5.0.6-318"
         );
-
-        let mut f: crate::fat::File = fs.open(default_entry_path).unwrap().try_into().unwrap();
-        let entry = super::parse_entry(&mut f).unwrap();
-        let s = super::ascii_strip(&entry.bzimage_path);
-        assert_eq!(s, "/EFI/org.clearlinux/kernel-org.clearlinux.kvm.5.0.6-318");
-        let s = super::ascii_strip(&entry.cmdline);
-        let s = s.trim_matches(char::from(0));
-        assert_eq!(s, "root=PARTUUID=ae06d187-e9fc-4d3b-9e5b-8e6ff28e894f console=tty0 console=ttyS0,115200n8 console=hvc0 quiet init=/usr/lib/systemd/systemd-bootchart initcall_debug tsc=reliable no_timer_check noreplace-smp cryptomgr.notests rootfstype=ext4,btrfs,xfs kvm-intel.nested=1 rw");
+        assert_eq!(entry.options, "root=PARTUUID=ae06d187-e9fc-4d3b-9e5b-8e6ff28e894f console=tty0 console=ttyS0,115200n8 console=hvc0 quiet init=/usr/lib/systemd/systemd-bootchart initcall_debug tsc=reliable no_timer_check noreplace-smp cryptomgr.notests rootfstype=ext4,btrfs,xfs kvm-intel.nested=1 rw");
     }
 
     macro_rules! entry_pattern_matches {

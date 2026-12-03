@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright © 2019 Intel Corporation
 
-use crate::{
-    block::{Error as BlockError, SectorBuf, SectorRead},
-    mem::MemoryRegion,
-};
+use crate::block::{Error as BlockError, SectorBuf, SectorRead};
 
 #[repr(C, packed)]
 struct Header {
@@ -86,8 +83,9 @@ impl Default for DirectoryEntry {
 }
 
 impl DirectoryEntry {
-    pub fn long_name(&self) -> [u8; 255] {
-        self.long_name
+    pub fn long_name(&self) -> &[u8] {
+        let len = self.long_name.iter().position(|&b| b == 0).unwrap_or(255);
+        &self.long_name[..len]
     }
 
     pub fn is_file(&self) -> bool {
@@ -465,24 +463,6 @@ pub trait Read {
     fn read(&mut self, data: &mut [u8]) -> Result<u32, Error>;
     fn seek(&mut self, offset: u32) -> Result<(), Error>;
     fn get_size(&self) -> u32;
-
-    // Loads the remainder of the file into the specified memory region
-    fn load_file(&mut self, mem: &mut MemoryRegion) -> Result<(), Error> {
-        let mut chunks = mem.as_bytes().chunks_exact_mut(SectorBuf::len());
-        for chunk in chunks.by_ref() {
-            self.read(chunk)?;
-        }
-        let last = chunks.into_remainder();
-        if last.is_empty() {
-            return Ok(());
-        }
-        // Use tmp buffer for last, partial sector
-        let mut dst = SectorBuf::new();
-        let bytes = self.read(dst.as_mut_bytes())? as usize;
-        assert_eq!(bytes, last.len());
-        last.copy_from_slice(&dst.as_bytes()[..bytes]);
-        Ok(())
-    }
 }
 
 impl<'a> Read for File<'a> {

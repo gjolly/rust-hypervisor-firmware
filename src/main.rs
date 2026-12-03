@@ -37,6 +37,7 @@ mod common;
 mod arch;
 mod block;
 mod boot;
+mod bootfs;
 mod bootinfo;
 mod bzimage;
 #[cfg(target_arch = "x86_64")]

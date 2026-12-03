@@ -1,27 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright © 2019 Intel Corporation
 
-use atomic_refcell::AtomicRefCell;
-
 use crate::{
     block::SectorBuf,
     boot::{Header, Params},
+    bootfs::{self, File},
     bootinfo::{EntryType, Info},
-    fat::{self, Read},
     mem::MemoryRegion,
 };
 
 #[derive(Debug)]
 pub enum Error {
     #[allow(dead_code)]
-    File(fat::Error),
+    File(bootfs::Error),
     NoInitrdMemory,
     MagicMissing,
     NotRelocatable,
+    InvalidKernelSize,
+    CommandLineTooLong,
 }
 
-impl From<fat::Error> for Error {
-    fn from(e: fat::Error) -> Error {
+impl From<bootfs::Error> for Error {
+    fn from(e: bootfs::Error) -> Error {
         Error::File(e)
     }
 }
@@ -37,7 +37,7 @@ impl Kernel {
         kernel
     }
 
-    pub fn load_kernel(&mut self, info: &dyn Info, f: &mut dyn Read) -> Result<(), Error> {
+    pub fn load_kernel(&mut self, info: &dyn Info, f: &mut File) -> Result<(), Error> {
         self.0.hdr = Header::from_file(f)?;
 
         if self.0.hdr.boot_flag != 0xAA55 || self.0.hdr.header != *b"HdrS" {
@@ -54,11 +54,15 @@ impl Kernel {
             n => n as u32,
         };
         let setup_bytes = (setup_sects + 1) * SectorBuf::len() as u32;
-        let remaining_bytes = f.get_size() - setup_bytes;
+        let remaining_bytes = f
+            .len()
+            .checked_sub(setup_bytes)
+            .filter(|&size| size != 0)
+            .ok_or(Error::InvalidKernelSize)?;
 
         let mut region = MemoryRegion::new(info.kernel_load_addr(), remaining_bytes as u64);
         f.seek(setup_bytes)?;
-        f.load_file(&mut region)?;
+        f.read_exact(region.as_bytes())?;
 
         // Fill out "write/modify" fields
         self.0.hdr.type_of_loader = 0xff; // Unknown Loader
@@ -77,7 +81,7 @@ impl Kernel {
         // Limit to 4GiB identity mapped area
         let initrd_addr_max = u64::min(initrd_addr_max, (4 << 30) - 1);
 
-        let max_start = (initrd_addr_max + 1) - size;
+        let max_start = (initrd_addr_max + 1).checked_sub(size)?;
 
         // Align address to 2MiB boundary as we use 2 MiB pages
         let max_start = max_start & !((2 << 20) - 1);
@@ -119,8 +123,8 @@ impl Kernel {
         current_addr
     }
 
-    pub fn load_initrd(&mut self, f: &mut dyn Read) -> Result<(), Error> {
-        let size = f.get_size() as u64;
+    pub fn load_initrd(&mut self, f: &mut File) -> Result<(), Error> {
+        let size = u64::from(f.len());
         let addr = match self.initrd_addr(size) {
             Some(addr) => addr,
             None => return Err(Error::NoInitrdMemory),
@@ -128,7 +132,7 @@ impl Kernel {
 
         let mut region = MemoryRegion::new(addr, size);
         f.seek(0)?;
-        f.load_file(&mut region)?;
+        f.read_exact(region.as_bytes())?;
 
         // initrd pointer/size
         self.0.hdr.ramdisk_image = addr as u32;
@@ -136,11 +140,31 @@ impl Kernel {
         Ok(())
     }
 
-    pub fn append_cmdline(&mut self, addition: &[u8]) {
-        if !addition.is_empty() {
-            CMDLINE.borrow_mut().append(addition);
-            assert!(CMDLINE.borrow().len() < self.0.hdr.cmdline_size);
+    pub fn set_cmdline(&mut self, firmware: &[u8], entry: &[u8]) -> Result<(), Error> {
+        let sources = [firmware, entry];
+        let len = sources
+            .iter()
+            .filter(|source| !source.is_empty())
+            .map(|source| source.len() + 1)
+            .sum::<usize>();
+        if len == 0 {
+            self.0.hdr.cmd_line_ptr = 0;
+            return Ok(());
         }
+        if len >= self.0.hdr.cmdline_size as usize || len >= CMDLINE_MAX_LEN as usize {
+            return Err(Error::CommandLineTooLong);
+        }
+        let mut region = MemoryRegion::new(CMDLINE_START, len as u64 + 1);
+        let bytes = region.as_bytes();
+        let mut end = 0;
+        for source in sources.into_iter().filter(|source| !source.is_empty()) {
+            bytes[end] = b' ';
+            end += 1;
+            bytes[end..end + source.len()].copy_from_slice(source);
+            end += source.len();
+        }
+        bytes[end] = 0;
+        Ok(())
     }
 
     pub fn boot(&mut self) {
@@ -156,33 +180,3 @@ impl Kernel {
 // This is the highest region at which we can load the kernel command line.
 const CMDLINE_START: u64 = 0x4b000;
 const CMDLINE_MAX_LEN: u64 = 0x10000;
-
-static CMDLINE: AtomicRefCell<CmdLine> = AtomicRefCell::new(CmdLine::new());
-
-struct CmdLine {
-    region: MemoryRegion,
-    length: usize, // Does not include null pointer
-}
-
-impl CmdLine {
-    const fn new() -> Self {
-        Self {
-            region: MemoryRegion::new(CMDLINE_START, CMDLINE_MAX_LEN),
-            length: 0,
-        }
-    }
-
-    const fn len(&self) -> u32 {
-        self.length as u32
-    }
-
-    fn append(&mut self, args: &[u8]) {
-        let bytes = self.region.as_bytes();
-        bytes[self.length] = b' ';
-        self.length += 1;
-
-        bytes[self.length..self.length + args.len()].copy_from_slice(args);
-        self.length += args.len();
-        bytes[self.length] = 0;
-    }
-}

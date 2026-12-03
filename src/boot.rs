@@ -4,9 +4,8 @@
 use core::mem;
 
 use crate::{
+    bootfs::{Error, File},
     bootinfo::{EntryType, Info, MemoryEntry},
-    fat::{Error, Read},
-    mem::MemoryRegion,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -190,12 +189,10 @@ pub struct Header {
 
 impl Header {
     // Read a kernel header from the first two sectors of a file
-    pub fn from_file(f: &mut dyn Read) -> Result<Self, Error> {
-        let data: [u8; 1024] = [0; 1024];
-        let mut region = MemoryRegion::from_bytes(&data);
-
+    pub fn from_file(f: &mut File) -> Result<Self, Error> {
+        let mut data = [0; 1024];
         f.seek(0)?;
-        f.load_file(&mut region)?;
+        f.read_exact(&mut data)?;
 
         #[repr(C)]
         struct HeaderData {
