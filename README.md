@@ -27,12 +27,45 @@ all the way into the OS.
 ## Features
 
 * virtio (PCI) block support
-* GPT parsing (to find EFI system partition)
+* GPT discovery of the EFI system partition (ESP) and XBOOTLDR
 * FAT12/16/32 directory traversal and file reading
+* Read-only ext4 XBOOTLDR alongside a FAT ESP
 * bzImage loader
 * "Boot Loader Specification" parser
 * PE32+ loader
 * Minimal EFI environment (sufficient to boot shim + GRUB2 as used by Ubuntu)
+
+### Direct boot from a separate /boot
+
+On x86-64, a GPT partition with type
+`bc13c2ff-59e6-4262-a352-b275fd6f7172` (XBOOTLDR) can supply Type #1
+entries on the same disk as the FAT ESP. The firmware supports mixing ext4
+XBOOTLDR and a FAT ESP as an extension to the Boot Loader Specification.
+On an image whose separate `/boot` already has this GPT type, add an entry
+such as `/boot/loader/entries/ubuntu.conf`:
+
+```text
+title Ubuntu
+linux /vmlinuz-<version>
+initrd /initrd.img-<version>
+options root=PARTUUID=<root-partition-uuid> ro console=ttyS0
+```
+
+Use the existing filenames and kernel arguments for the image. Both paths
+start at the root of the partition containing the entry, so the example
+uses the kernel and initrd already under `/boot`. The loader accepts one
+initrd path.
+
+The optional `/loader/loader.conf` on the ESP can select an entry by its
+filename pattern across both partitions. Without a match, XBOOTLDR takes
+precedence. If direct loading fails, the firmware can try the selected
+ESP entry or fall back to the ESP's default EFI executable.
+
+The ext4 reader accepts clean filesystems with 1, 2, or 4 KiB blocks and up
+to 4096 block groups. It reports corrupt metadata, unsupported filesystem
+features, and filesystems that require recovery as boot errors. Complete
+journal recovery and filesystem repair outside the firmware before using
+direct boot.
 
 ## x86-64 Support
 

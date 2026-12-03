@@ -9,7 +9,9 @@ use crate::{
     bootfs::{self, Filesystem},
     bootinfo,
     bzimage::{self, Kernel},
-    efi, fat,
+    efi,
+    ext4::{self, Symlinks},
+    fat,
 };
 
 const ENTRY_DIRECTORY: &str = "/loader/entries";
@@ -43,7 +45,7 @@ fn read_text<'a>(
     path: &str,
     buf: &'a mut [u8; MAX_CONFIG_SIZE],
 ) -> Result<&'a str, Error> {
-    let mut file = fs.open(path)?;
+    let mut file = fs.open(path, Symlinks::Reject)?;
     let data = buf
         .get_mut(..file.len() as usize)
         .ok_or(Error::InvalidConfig)?;
@@ -101,14 +103,14 @@ impl Entry<'_> {
             return Err(bootfs::Error::InvalidPath);
         }
         if fat::is_absolute_path(path) {
-            return self.fs.open(path);
+            return self.fs.open(path, Symlinks::Follow);
         }
         let mut absolute = String::<MAX_CONFIG_SIZE>::new();
         absolute.push('/').unwrap();
         absolute
             .push_str(path)
             .map_err(|_| bootfs::Error::InvalidPath)?;
-        self.fs.open(&absolute)
+        self.fs.open(&absolute, Symlinks::Follow)
     }
 }
 
@@ -306,21 +308,26 @@ pub fn prepare_boot<'a>(
     esp: &'a fat::Filesystem,
     info: &dyn bootinfo::Info,
 ) -> Result<Boot<'a>, fat::Error> {
-    let source = xbootldr.and_then(|(start, end)| {
-        let mut fs = fat::Filesystem::new(device, start, end);
-        match fs.init() {
-            Ok(()) => Some(fs),
-            Err(error) => {
-                warn!("Cannot open XBOOTLDR as FAT: {error:?}");
-                None
+    let mut fat_xbootldr = None;
+    let mut ext4_xbootldr = None;
+    if let Some(range) = xbootldr {
+        match ext4::Filesystem::probe(device, range) {
+            Ok(Some(fs)) => ext4_xbootldr = Some(fs),
+            Ok(None) => {
+                let mut fs = fat::Filesystem::new(device, range.0, range.1);
+                match fs.init() {
+                    Ok(()) => fat_xbootldr = Some(fs),
+                    Err(error) => warn!("Cannot open XBOOTLDR as FAT: {error:?}"),
+                }
             }
+            Err(error) => warn!("Cannot open ext4 XBOOTLDR: {error:?}"),
         }
-    });
-    match try_direct_boot(
-        source.as_ref().map(Filesystem::Fat),
-        Filesystem::Fat(esp),
-        info,
-    ) {
+    }
+    let source = ext4_xbootldr
+        .as_ref()
+        .map(Filesystem::Ext4)
+        .or_else(|| fat_xbootldr.as_ref().map(Filesystem::Fat));
+    match try_direct_boot(source, Filesystem::Fat(esp), info) {
         Ok(Some(kernel)) => return Ok(Boot::Linux(kernel)),
         Ok(None) => {}
         Err(error) => warn!("Cannot select a Type #1 entry: {error:?}"),

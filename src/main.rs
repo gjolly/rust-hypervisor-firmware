@@ -48,6 +48,7 @@ mod cmos;
 mod coreboot;
 mod delay;
 mod efi;
+mod ext4;
 mod fat;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 mod fdt;

@@ -31,6 +31,7 @@ efi-var = []
 [dependencies]
 bitflags = "2.13.0"
 atomic_refcell = "0.1.14"
+ext4-view = { version = "=1.0.0", default-features = false }
 linked_list_allocator = "0.10.5"
 r-efi = { version = "5.3.0", features = ["efiapi"] }
 heapless = "0.9.3"
