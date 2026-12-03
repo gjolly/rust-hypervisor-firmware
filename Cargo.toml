@@ -8,6 +8,9 @@ edition = "2021"
 # needed here to make "cargo check" and "cargo clippy" run without errors.
 [profile.dev]
 panic = "abort"
+# The x86 firmware, including the ext4 heap, must fit below 2 MiB.
+opt-level = "s"
+lto = "thin"
 
 [profile.release]
 panic = "abort"
@@ -28,6 +31,7 @@ efi-var = []
 [dependencies]
 bitflags = "2.13.0"
 atomic_refcell = "0.1.14"
+linked_list_allocator = "0.10.5"
 r-efi = { version = "5.3.0", features = ["efiapi"] }
 heapless = "0.9.3"
 log = "0.4.32"

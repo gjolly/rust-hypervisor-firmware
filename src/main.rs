@@ -13,6 +13,8 @@
 #![cfg_attr(not(feature = "log-serial"), allow(unused_variables, unused_imports))]
 #![cfg_attr(target_arch = "riscv64", feature(riscv_ext_intrinsics))]
 
+extern crate alloc;
+
 #[cfg(all(not(test), not(feature = "integration_tests")))]
 use core::panic::PanicInfo;
 
@@ -49,6 +51,8 @@ mod efi;
 mod fat;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 mod fdt;
+#[cfg(not(test))]
+mod heap;
 #[cfg(all(test, feature = "integration_tests"))]
 mod integration;
 mod layout;
@@ -251,6 +255,9 @@ pub extern "C" fn rust64_start(a0: u64, a1: *const u8) -> ! {
 }
 
 fn main(info: &dyn bootinfo::Info) -> ! {
+    #[cfg(not(test))]
+    heap::init();
+
     info!("Booting with {}", info.name());
 
     pci::print_bus();
