@@ -515,7 +515,7 @@ impl<'a> Read for File<'a> {
             Ok(()) => {
                 self.sector_offset += 1;
                 let sector_size = SectorBuf::len() as u32;
-                if (self.position + sector_size) > self.size {
+                if self.size - self.position < sector_size {
                     let bytes_read = self.size - self.position;
                     self.position = self.size;
                     Ok(bytes_read)
@@ -572,11 +572,12 @@ impl<'a> Read for File<'a> {
 
 impl<'a> SectorRead for Filesystem<'a> {
     fn read(&self, sector: u64, data: &mut [u8]) -> Result<(), crate::block::Error> {
-        if self.start + sector > self.last {
-            Err(crate::block::Error::BlockIO)
-        } else {
-            self.device.read(self.start + sector, data)
-        }
+        let lba = self
+            .start
+            .checked_add(sector)
+            .filter(|&lba| lba <= self.last)
+            .ok_or(BlockError::BlockIO)?;
+        self.device.read(lba, data)
     }
 }
 
@@ -665,7 +666,13 @@ impl<'a> Filesystem<'a> {
         self.bytes_per_sector = u32::from(h.bytes_per_sector);
         self.fat_count = u32::from(h.fat_count);
         self.sectors_per_cluster = u32::from(h.sectors_per_cluster);
-        self.root_dir_sectors = (u32::from(h.root_dir_count * 32)).div_ceil(self.bytes_per_sector);
+        if self.bytes_per_sector != SectorBuf::len() as u32
+            || !self.sectors_per_cluster.is_power_of_two()
+            || self.fat_count == 0
+        {
+            return Err(Error::Unsupported);
+        }
+        self.root_dir_sectors = (u32::from(h.root_dir_count) * 32).div_ceil(self.bytes_per_sector);
 
         self.sectors_per_fat = if h.legacy_sectors_per_fat == 0 {
             let h32 = unsafe { &*(data.as_bytes().as_ptr() as *const Fat32Header) };
@@ -681,9 +688,16 @@ impl<'a> Filesystem<'a> {
         };
 
         self.first_fat_sector = u32::from(h.reserved_sectors);
-        self.first_data_sector =
-            self.first_fat_sector + (self.fat_count * self.sectors_per_fat) + self.root_dir_sectors;
-        self.data_sector_count = self.sectors - self.first_data_sector;
+        self.first_data_sector = self
+            .fat_count
+            .checked_mul(self.sectors_per_fat)
+            .and_then(|n| n.checked_add(self.first_fat_sector + self.root_dir_sectors))
+            .ok_or(Error::Unsupported)?;
+        self.data_sector_count = self
+            .sectors
+            .checked_sub(self.first_data_sector)
+            .filter(|&n| n > 0)
+            .ok_or(Error::Unsupported)?;
         self.data_cluster_count = self.data_sector_count / self.bytes_per_sector;
 
         self.clusters = self.data_sector_count / u32::from(h.sectors_per_cluster);
@@ -850,10 +864,12 @@ impl<'a> Filesystem<'a> {
     }
 
     fn open_from(&self, from: &Directory, path: &str) -> Result<Node, Error> {
-        let len = crate::common::ascii_length(path);
-        assert!(len < 256);
         let mut p = [0_u8; 256];
         let mut residual = if !is_absolute_path(path) {
+            let len = crate::common::ascii_length(path);
+            if len >= p.len() {
+                return Err(Error::NotFound);
+            }
             p[0] = b'/';
             p[1..1 + len].clone_from_slice(&path.as_bytes()[..len]);
             core::str::from_utf8(&p).unwrap()
@@ -902,9 +918,10 @@ impl<'a> Filesystem<'a> {
                                     current_dir = self.get_directory(de.cluster).unwrap();
                                     break;
                                 }
-                                FileType::File => {
+                                FileType::File if residual.is_empty() => {
                                     return Ok(self.get_file(de.cluster, de.size).unwrap().into())
                                 }
+                                FileType::File => return Err(Error::NotFound),
                             }
                         }
                     }
