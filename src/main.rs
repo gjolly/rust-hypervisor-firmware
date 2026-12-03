@@ -117,7 +117,7 @@ fn boot_from_device(
         device.get_capacity()
     );
 
-    let (start, end) = match part::find_efi_partition(device) {
+    let partitions = match part::find_boot_partitions(device, device.get_capacity()) {
         Ok(p) => p,
         Err(err) => {
             error!("Failed to find EFI partition: {err:?}");
@@ -126,7 +126,7 @@ fn boot_from_device(
     };
     info!("Found EFI partition");
 
-    let mut f = fat::Filesystem::new(device, start, end);
+    let mut f = fat::Filesystem::new(device, partitions.esp.0, partitions.esp.1);
     if let Err(err) = f.init() {
         error!("Failed to create filesystem: {err:?}");
         return Err(Error::Fat(err));

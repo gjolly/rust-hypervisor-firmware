@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright © 2019 Intel Corporation
 
+use core::{mem::size_of, ops::ControlFlow};
+
 use crate::block::{Error as BlockError, SectorBuf, SectorRead};
 
 #[repr(C, packed)]
@@ -18,7 +20,7 @@ struct Header {
     _disk_guid: [u8; 16],
     first_part_lba: u64,
     part_count: u32,
-    _part_entry_size: u32,
+    part_entry_size: u32,
     _part_crc: u32,
 }
 
@@ -46,6 +48,15 @@ impl PartitionEntry {
                 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b, // BE 00A0C93EC93B
             ]
     }
+
+    fn is_xbootldr_partition(&self) -> bool {
+        // bc13c2ff-59e6-4262-a352-b275fd6f7172 in GPT byte order.
+        self.type_guid
+            == [
+                0xff, 0xc2, 0x13, 0xbc, 0xe6, 0x59, 0x62, 0x42, 0xa3, 0x52, 0xb2, 0x75, 0xfd, 0x6f,
+                0x71, 0x72,
+            ]
+    }
 }
 
 #[derive(Debug)]
@@ -54,11 +65,13 @@ pub enum Error {
     Block(BlockError),
     HeaderNotFound,
     ViolatesSpecification,
-    ExceededPartitionCount,
     NoEFIPartition,
 }
 
-pub fn get_partitions(r: &dyn SectorRead, parts_out: &mut [PartitionEntry]) -> Result<u32, Error> {
+fn visit_partitions(
+    r: &dyn SectorRead,
+    mut visit: impl FnMut(&PartitionEntry) -> ControlFlow<()>,
+) -> Result<(), Error> {
     let mut data = SectorBuf::new();
     match r.read(1, data.as_mut_bytes()) {
         Ok(_) => {}
@@ -73,63 +86,91 @@ pub fn get_partitions(r: &dyn SectorRead, parts_out: &mut [PartitionEntry]) -> R
         return Err(Error::HeaderNotFound);
     }
 
-    if h.first_usable_lba < 34 {
+    let first_part_lba = h.first_part_lba;
+    let entries_per_sector = (SectorBuf::len() / size_of::<PartitionEntry>()) as u32;
+    let mut remaining = h.part_count;
+    let sectors = u64::from(remaining.div_ceil(entries_per_sector));
+    if h.first_usable_lba < 34
+        || h.part_entry_size as usize != size_of::<PartitionEntry>()
+        || first_part_lba < 2
+        || sectors > h.first_usable_lba.saturating_sub(first_part_lba)
+    {
         return Err(Error::ViolatesSpecification);
     }
 
-    let part_count = h.part_count;
-    let mut checked_part_count = 0;
-
-    let first_usable_lba = h.first_usable_lba;
-    let first_part_lba = h.first_part_lba;
-
-    let mut current_part = 0u32;
-
-    for lba in first_part_lba..first_usable_lba {
+    for lba in first_part_lba..first_part_lba + sectors {
         match r.read(lba, data.as_mut_bytes()) {
             Ok(_) => {}
             Err(e) => return Err(Error::Block(e)),
         }
 
-        // Safe as size of partition struct * 4 is 512 bytes (size of data)
+        // Each packed entry fits in the sector.
+        let count = remaining.min(entries_per_sector);
         let parts = unsafe {
-            core::slice::from_raw_parts(data.as_bytes().as_ptr() as *const PartitionEntry, 4)
+            core::slice::from_raw_parts(
+                data.as_bytes().as_ptr().cast::<PartitionEntry>(),
+                count as usize,
+            )
         };
 
         for p in parts {
-            if p.guid == [0; 16] {
-                continue;
+            if p.guid != [0; 16] && visit(p).is_break() {
+                return Ok(());
             }
-            parts_out[current_part as usize] = *p;
-            current_part += 1;
         }
-
-        checked_part_count += 4;
-        if checked_part_count >= part_count {
-            break;
-        }
+        remaining -= count;
     }
 
-    Ok(current_part)
+    Ok(())
 }
 
-/// Find EFI partition
+pub fn get_partitions(r: &dyn SectorRead, parts_out: &mut [PartitionEntry]) -> Result<u32, Error> {
+    let mut count = 0;
+    visit_partitions(r, |part| {
+        let Some(slot) = parts_out.get_mut(count) else {
+            return ControlFlow::Break(());
+        };
+        *slot = *part;
+        count += 1;
+        ControlFlow::Continue(())
+    })?;
+    Ok(count as u32)
+}
+
+pub struct BootPartitions {
+    pub esp: (u64, u64),
+    #[allow(dead_code)]
+    pub xbootldr: Option<(u64, u64)>,
+}
+
+pub fn find_boot_partitions(r: &dyn SectorRead, capacity: u64) -> Result<BootPartitions, Error> {
+    let mut esp = None;
+    let mut xbootldr = None;
+    visit_partitions(r, |part| {
+        if part.first_lba <= part.last_lba && part.last_lba < capacity {
+            let range = (part.first_lba, part.last_lba);
+            if part.is_efi_partition() && esp.is_none() {
+                esp = Some(range);
+            } else if part.is_xbootldr_partition() && xbootldr.is_none() {
+                xbootldr = Some(range);
+            }
+        }
+        if esp.is_some() && xbootldr.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+
+    Ok(BootPartitions {
+        esp: esp.ok_or(Error::NoEFIPartition)?,
+        xbootldr,
+    })
+}
+
+#[cfg(test)]
 pub fn find_efi_partition(r: &dyn SectorRead) -> Result<(u64, u64), Error> {
-    // Assume no more than 16 partitions on the disk
-    let mut parts = [PartitionEntry::default(); 16];
-
-    let part_count = get_partitions(r, &mut parts)? as usize;
-
-    for (checked_part_count, p) in (parts[0..part_count]).iter().enumerate() {
-        if p.is_efi_partition() {
-            return Ok((p.first_lba, p.last_lba));
-        }
-        if checked_part_count == part_count {
-            return Err(Error::ExceededPartitionCount);
-        }
-    }
-
-    Err(Error::NoEFIPartition)
+    Ok(find_boot_partitions(r, u64::MAX)?.esp)
 }
 
 #[cfg(test)]
